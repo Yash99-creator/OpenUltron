@@ -13,7 +13,7 @@
 
 **One repo. $0. Windows 10/11. With Voice ID, it answers to you, not the TV.**
 
-[![Stars](https://img.shields.io/github/stars/codeWithNitish01/OpenUltron?style=social)](https://github.com/codeWithNitish01/OpenUltron/stargazers)
+style=social)](https://github.com/codeWithNitish01/OpenUltron/stargazers)
 [![Price](https://img.shields.io/badge/price-%240-brightgreen)](#is-it-really-free)
 [![Local-first](https://img.shields.io/badge/servers-127.0.0.1%20only-red)](#privacy)
 
