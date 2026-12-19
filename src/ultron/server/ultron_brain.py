@@ -2296,6 +2296,19 @@ def ultron_presence_set(request: Request, body: dict[str, Any]) -> dict[str, Any
     return {"ok": True}
 
 
+@ultron_router.post("/v1/ultron/voice/event")
+def ultron_voice_event(request: Request, body: dict[str, Any]) -> dict[str, Any]:
+    """Wake word / transcript / tool steps / reply from the desktop ears or a HUD.
+
+    The latest snapshot is returned by GET /v1/ultron/events as "voice", which
+    the cursor companion polls to mirror the live turn on the cursor.
+    """
+    _check(request, json_body=True)
+    from ultron.server import voice_sync
+
+    return voice_sync.update(body)
+
+
 @ultron_router.get("/v1/ultron/events")
 def ultron_events(
     request: Request, client: str = "hud", listening: bool = False
@@ -2312,10 +2325,11 @@ def ultron_events(
     # A HUD tab that isn't listening leaves events for the desktop app to speak.
     take = client != "hud" or listening
     from ultron import owner_lock
-    from ultron.server import pilot_mode, sentinel_mode
+    from ultron.server import pilot_mode, sentinel_mode, voice_sync
 
     return {
         "events": assistant_tools.pop_events() if take else [],
+        "voice": voice_sync.snapshot(),
         "hud_listening": _time.time() - assistant_tools._HUD_LISTENING["at"] < 8,
         "look": sentinel_mode.look(),
         "restart_at": _RESTART["at"],

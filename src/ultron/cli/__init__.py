@@ -108,6 +108,7 @@ if not _DATA_BOUNDARY_BOOTSTRAP:
     from ultron.cli.compose_cmd import compose
     from ultron.cli.config_cmd import config
     from ultron.cli.connect_cmd import connect
+    from ultron.cli.cursor_cmd import cursor
     from ultron.cli.daemon_cmd import restart, start, status, stop
     from ultron.cli.digest_cmd import digest
     from ultron.cli.doctor_cmd import doctor
@@ -170,6 +171,7 @@ if not _DATA_BOUNDARY_BOOTSTRAP:
     cli.add_command(registry, "registry")
     cli.add_command(config, "config")
     cli.add_command(connect, "connect")
+    cli.add_command(cursor, "cursor")
     cli.add_command(digest, "digest")
 
     # Deep Research setup pulls the ingestion pipeline (embeddings/numpy). Guard

@@ -39,6 +39,7 @@ import numpy as np
 
 from ultron import voice_id
 from ultron.core.paths import get_config_dir
+from ultron.voice_link import VoiceLink
 
 ROOT = Path(__file__).resolve().parents[2]
 HOME_DIR = get_config_dir()
@@ -62,6 +63,7 @@ _DEFAULTS = {
     "wake_threshold": 0.5,
     "follow_up_s": 8,
     "pause_s": 1.1,
+    "cursor_hud": True,  # start / stop the cursor HUD with the desktop app
 }
 _HALLUCINATION = re.compile(
     r"^\W*(thank you|thanks for watching|you|bye|\.+|okay)\W*$", re.I
@@ -463,9 +465,31 @@ class Brain:
         "You are speaking out loud: answer in one to three short sentences, no lists or markdown."
     )
 
-    def __init__(self, mouth: Mouth):
+    CONVERSATION = "desktop"  # shared with the cursor HUD, so follow-ups keep context
+
+    def __init__(self, mouth: Mouth, app: UltronApp | None = None):
         self.mouth = mouth
+        self.app = app
         self.history: list[dict] = []
+
+    def _voice(
+        self,
+        state: str,
+        text: str,
+        full: str,
+        tool: str = "",
+        reply: str | None = None,
+        **kw,
+    ) -> None:
+        """Tell the server/HUDs what this turn is doing (best effort)."""
+        if self.app is not None:
+            self.app.report_voice(
+                state,
+                transcript=text,
+                reply=full.strip() if reply is None else reply,
+                tool=tool,
+                **kw,
+            )
 
     def ask(self, text: str, on_text=None) -> str:
         self.history.append({"role": "user", "content": text})
@@ -479,31 +503,105 @@ class Brain:
             *self.history[-12:],
         ]
         gen = self.mouth.gen
-        full = pending = ""
+        full = pending = buf = ""
+        active: list[str] = []
+        used_tool = ""
+        saw_error = False
+        last_voice = 0.0
+
+        def feed(delta: str) -> None:
+            nonlocal full, pending
+            full += delta
+            pending += delta
+            while m := re.match(r"^([\s\S]*?[.!?…।])(\s+)", pending):
+                self.mouth.say(_persona(m.group(1)))
+                pending = pending[m.end() :]
+
         try:
             with httpx.stream(
                 "POST",
                 f"{API}/v1/ultron/reply/stream",
                 timeout=180,
-                json={"conversation_id": "desktop", "messages": messages},
+                json={
+                    "conversation_id": self.CONVERSATION,
+                    "messages": messages,
+                    # status frames (tool start/end, effort, error) drive the cursor HUD
+                    "events": True,
+                },
             ) as r:
                 r.raise_for_status()
-                for delta in r.iter_text():
+                for chunk in r.iter_text():
                     if gen != self.mouth.gen:  # interrupted
                         break
-                    full += delta
-                    pending += delta
-                    while m := re.match(r"^([\s\S]*?[.!?…।])(\s+)", pending):
-                        self.mouth.say(_persona(m.group(1)))
-                        pending = pending[m.end() :]
+                    buf += chunk
+                    while True:
+                        at = buf.find("\x1e")  # status frame: RS + one JSON line
+                        if at < 0:
+                            if buf:
+                                feed(buf)
+                                buf = ""
+                            break
+                        if at > 0:
+                            feed(buf[:at])
+                            buf = buf[at:]
+                        nl = buf.find("\n", 1)
+                        if nl < 0:
+                            break  # frame still arriving
+                        frame, buf = buf[1:nl], buf[nl + 1 :]
+                        try:
+                            ev = json.loads(frame)
+                        except ValueError:
+                            continue
+                        kind = ev.get("type") if isinstance(ev, dict) else None
+                        if kind == "tool":
+                            name = str(ev.get("name") or "")
+                            if ev.get("phase") == "start":
+                                active.append(name)
+                                used_tool = name or used_tool
+                                last_voice = time.time()
+                                self._voice("acting", text, full, tool=name)
+                            else:
+                                if name in active:
+                                    active.remove(name)
+                                last_voice = time.time()
+                                self._voice(
+                                    "acting" if active else "thinking",
+                                    text,
+                                    full,
+                                    tool=active[-1] if active else "",
+                                )
+                        elif kind == "error":
+                            saw_error = True
+                    if gen != self.mouth.gen:
+                        break
+                    # Streamed text refreshes the bubble a few times a second.
+                    if full.strip() and time.time() - last_voice > 0.2:
+                        last_voice = time.time()
+                        self._voice(
+                            "acting" if active else "thinking",
+                            text,
+                            full,
+                            tool=active[-1] if active else "",
+                        )
         except Exception as exc:
             log.warning("Brain request failed: %s", exc)
+            saw_error = True
             full = full or "Sorry sir, I can't reach my brain right now."
             pending = pending or full
         if gen == self.mouth.gen:
             self.mouth.say(_persona(pending))
         # History goes back to the cloud, so it keeps "my creator" (no name).
         self.history.append({"role": "assistant", "content": full.strip()})
+        if gen == self.mouth.gen:  # an interrupted turn belongs to the new one
+            reply = full.strip()
+            if saw_error:
+                self._voice(
+                    "error", text, full, reply=reply or "Something went wrong, sir."
+                )
+            elif reply:
+                self._voice("ready", text, full, tool=used_tool)
+            else:
+                self._voice("idle", text, full)
         return full
 
 
@@ -671,6 +769,7 @@ class Ears:
                 if _WAKE_ANY.search(heard) and voice_id.is_owner(audio):
                     mouth.stop()
                     self.app.set_state("hearing")
+                    self.app.report_voice("listening", wake=True)
                     self._hear(stream, stt, frames, noise, wake_word=True)
                 elif (
                     mouth.speaking
@@ -683,6 +782,7 @@ class Ears:
                     log.info("Barge-in")
                     mouth.stop()
                     self.app.set_state("hearing")
+                    self.app.report_voice("listening")
                     self._hear(stream, stt, frames, noise, wake_word=False)
             else:
                 pre.append(chunk)
@@ -709,6 +809,9 @@ class Ears:
                 if wake_word:
                     self.app.mouth.say("Yes, sir?")
                     self.app.conversing = True
+                    self.app.report_voice("ready", reply="Yes, sir?")
+                else:
+                    self.app.report_voice("idle")
                 return
         audio = np.concatenate(frames).astype(np.float32) / 32768.0
         self.app.set_state("thinking")
@@ -729,20 +832,27 @@ class Ears:
             if wake_word:
                 self.app.mouth.say("Yes, sir?")
                 self.app.conversing = True
+                self.app.report_voice("ready", reply="Yes, sir?")
+            else:
+                self.app.report_voice("idle")
             return
         if not voice_id.is_owner(audio):
             log.info("Ignored: not the owner's voice")
+            self.app.report_voice("idle")
             return
         if _LEARN.search(text):
             open_hud()
         if self.app.mouth.echo(text):
             log.info("Ignored: Ultron's own voice")
+            self.app.report_voice("idle")
             return
         if _STOP.match(text):
             self.app.mouth.stop()
             self.app.conversing = False
+            self.app.report_voice("idle")
             return
         self.app.conversing = True
+        self.app.report_voice("thinking", transcript=text)
         threading.Thread(target=self.app.brain.ask, args=(text,), daemon=True).start()
 
 
@@ -1100,8 +1210,12 @@ class UltronApp:
         self.started = time.time()
         self.s = load_settings()
         self.mouth = Mouth(self.s)
-        self.brain = Brain(self.mouth)
+        self.brain = Brain(self.mouth, self)
         self.ears = Ears(self)
+        self.voice = VoiceLink("desktop", lambda: API)
+        self.cursor_proc: subprocess.Popen | None = None
+        self._cursor_retry_at = 0.0
+        self._backend_up = False
         self.hud_listening = False
         self.pilot = ""  # Pilot mode's status while it is on ("" = off)
         self.pilot_info = {"step": 0, "since": 0.0, "took": 0.0}
@@ -1127,6 +1241,72 @@ class UltronApp:
         self.icon.icon = self._image(self.COLORS[state])
         self.icon.title = self.TIPS[state]
 
+    # -- cursor HUD + voice sync ---------------------------------------------------------
+
+    def report_voice(self, state: str, **fields) -> None:
+        """Share the wake-word turn (wake / transcript / tools / reply) with HUDs."""
+        self.voice.post(state, **fields)
+
+    def _cursor_exe(self) -> str:
+        exe = ROOT / ".venv" / "Scripts" / "pythonw.exe"
+        return str(exe if exe.is_file() else Path(sys.executable))
+
+    def _sync_cursor_hud(self) -> None:
+        """Start the cursor HUD when enabled, and restart it if it exited."""
+        proc = self.cursor_proc
+        if proc is not None and proc.poll() is not None:
+            self.cursor_proc = None
+            self._cursor_retry_at = time.time() + 2.0
+            proc = None
+        if not self.s.get("cursor_hud", True):
+            if proc is not None:
+                self._stop_cursor_hud()
+            return
+        if proc is not None or time.time() < self._cursor_retry_at:
+            return
+        try:
+            self.cursor_proc = subprocess.Popen(
+                [
+                    self._cursor_exe(),
+                    "-m",
+                    "ultron.cursor_overlay",
+                    "--api",
+                    API,
+                    "--managed",
+                ],
+                cwd=str(ROOT),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=NOWIN,
+            )
+            log.info("Cursor HUD started (pid %s)", self.cursor_proc.pid)
+        except Exception:
+            log.warning("Could not start the cursor HUD", exc_info=True)
+            self._cursor_retry_at = time.time() + 15.0
+
+    def _stop_cursor_hud(self) -> None:
+        proc, self.cursor_proc = self.cursor_proc, None
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        log.info("Cursor HUD stopped")
+
+    def toggle_cursor_hud(self) -> None:
+        self.s["cursor_hud"] = not self.s.get("cursor_hud", True)
+        save_settings(self.s)
+        if self.s["cursor_hud"]:
+            self._cursor_retry_at = 0.0
+            self._sync_cursor_hud()
+        else:
+            self._stop_cursor_hud()
+
     def _events(self) -> None:
         """Speak reminders / morning brief and pause while the HUD listens."""
         vision = False
@@ -1135,6 +1315,10 @@ class UltronApp:
                 d = httpx.get(
                     f"{API}/v1/ultron/events", params={"client": "desktop"}, timeout=5
                 ).json()
+                if not self._backend_up:  # server (back) up: attach the cursor HUD
+                    self._backend_up = True
+                    self._cursor_retry_at = 0.0
+                self._sync_cursor_hud()
                 self.hud_listening = bool(d.get("hud_listening"))
                 vision = bool(d.get("vision_on"))
                 float_hud(vision and bool(d.get("vision_mini")))
@@ -1154,7 +1338,7 @@ class UltronApp:
                         if self.icon is not None:
                             self.icon.notify(ev["text"][:250], "Ultron")
             except Exception:
-                pass
+                self._backend_up = False
             # the float and Pilot's pill follow quickly
             time.sleep(1 if vision or self.pilot else 2)
 
@@ -1166,6 +1350,8 @@ class UltronApp:
         while self.mouth.speaking and time.time() < end:
             time.sleep(0.2)
         log.info("Restarting on request")
+        self._stop_cursor_hud()
+        self.voice.post("idle")
         stop_services()
         stop_server()
         os._exit(3)  # nonzero: the watchdog restarts us
@@ -1216,6 +1402,11 @@ class UltronApp:
                 checked=lambda _i: self.s.get("widget", True),
             ),
             Item(
+                "Cursor HUD (follows the mouse)",
+                lambda *_: self.toggle_cursor_hud(),
+                checked=lambda _i: bool(self.s.get("cursor_hud", True)),
+            ),
+            Item(
                 'Listening ("Ultron")',
                 self._toggle("listening"),
                 checked=lambda _i: self.s["listening"],
@@ -1252,6 +1443,9 @@ class UltronApp:
 
     def quit(self, icon, _item) -> None:
         self.mouth.stop()
+        self._stop_cursor_hud()
+        self.voice.post("idle")
+        self.voice.stop()
         stop_services()
         self.done = True
         icon.stop()
@@ -1261,6 +1455,7 @@ class UltronApp:
         ensure_services()
         # Online as soon as the brain answers; the voice models keep loading in the background.
         self.set_state("idle")
+        self._sync_cursor_hud()
         threading.Thread(target=self._events, daemon=True, name="ultron-events").start()
         threading.Thread(target=self.ears.run, daemon=True, name="ultron-ears").start()
         self.mouth.say("Ultron online.")
